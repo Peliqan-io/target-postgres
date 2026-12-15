@@ -161,6 +161,8 @@ def _line_handler(state_tracker, target, invalid_records_detect, invalid_records
         stream_buffer = state_tracker.streams[line_data['stream']]
         state_tracker.flush_stream(line_data['stream'])
         target.activate_version(stream_buffer, line_data['version'])
+    elif line_data['type'] == 'EXECUTE_SQL':
+        _execute_sql(state_tracker, target, line_data)
     elif line_data['type'] == 'STATE':
         # pass the string instead of the deserialized object to save memory in the deque
         state_tracker.handle_state_message(line)
@@ -168,6 +170,41 @@ def _line_handler(state_tracker, target, invalid_records_detect, invalid_records
         raise TargetError('Unknown message type {} in message {}'.format(
             line_data['type'],
             line))
+
+
+TARGET_TYPE = 'postgres'
+
+
+def _execute_sql(state_tracker, target, line_data):
+    """EXECUTE_SQL: {"type": "EXECUTE_SQL", "target": "postgres" | [...], "sql": "..."}.
+
+    Runs only when this target's type is `target` (or in it). Everything received
+    before it is written first (records and deletes of every stream, then the
+    states they cover); the next message is read only after the SQL committed.
+    """
+    targets = line_data.get('target')
+    if isinstance(targets, str):
+        targets = [targets]
+    if not isinstance(targets, list) or not targets:
+        raise TargetError('`target` is required in EXECUTE_SQL (a target type or a list): {}'.format(line_data))
+    if TARGET_TYPE not in targets:
+        LOGGER.info('EXECUTE_SQL for {} skipped: not meant for {}'.format(', '.join(map(str, targets)), TARGET_TYPE))
+        return
+    sql = line_data.get('sql')
+    if not isinstance(sql, str) or not sql.strip():
+        raise TargetError('`sql` is required in EXECUTE_SQL: {}'.format(line_data))
+    if target.config.get('disable_execute_sql'):
+        raise TargetError('EXECUTE_SQL refused: disable_execute_sql is set in the target config')
+
+    state_tracker.flush_streams(force=True)
+    with target.conn.cursor() as cur:
+        try:
+            cur.execute(sql)
+            target.conn.commit()
+        except Exception as ex:
+            target.conn.rollback()
+            raise TargetError('EXECUTE_SQL failed: {}'.format(sql), ex)
+        LOGGER.info('EXECUTE_SQL done ({} row(s)): {}'.format(cur.rowcount, sql))
 
 
 def _send_usage_stats():
