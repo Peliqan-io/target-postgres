@@ -105,6 +105,7 @@ here.
 | `after_run_sql`             | `["string", "null"]`  | `None`                             | Raw SQL statement(s) to execute as soon as the connection to Postgres is opened by the target. Useful for setup like `SET ROLE` or other connection state that is important.                                                                                                                                                                                                          |
 | `before_run_sql_file`       | `["string", "null"]`  | `None`                             | Similar to `before_run_sql` but reads an external file instead of SQL in the JSON config file.                                                                                                                                                                                                                                                                                        |
 | `after_run_sql_file`        | `["string", "null"]`  | `None`                             | Similar to `after_run_sql` but reads an external file instead of SQL in the JSON config file.                                                                                                                                                                                                                                                                                         |
+| `disable_execute_sql`       | `["boolean", "null"]` | `false`                            | Refuse `EXECUTE_SQL` messages meant for `postgres` (the run fails on one). See [EXECUTE_SQL](#execute_sql).
 | `application_name`        | `["string", "null"]`  | `None`                             | Set the postgresql `application_name` connection option to help with debugging, etc...                                                                                                                                                                                                                                                                                         |
 
 
@@ -255,3 +256,16 @@ Data Mill helps organizations utilize modern data infrastructure and data scienc
 ---
 
 Copyright Data Mill Services, LLC 2018
+
+## EXECUTE_SQL
+
+A tap can ask the target to run SQL with a Peliqan Singer message:
+
+```json
+{"type": "EXECUTE_SQL", "target": "postgres", "sql": "DELETE FROM my_schema.orders WHERE status = 'void'"}
+```
+
+- `target` is a target type or a list of them. target-postgres runs the SQL only if `postgres` is listed; otherwise it logs that it skipped it.
+- Before running it, the target writes every record and delete it received before the message, and emits the state they cover. The next message is read only after the SQL is committed.
+- Rows of a versioned (FULL_TABLE) stream are only in the staging table until that stream's ACTIVATE_VERSION.
+- A failing statement fails the run. `disable_execute_sql: true` refuses the message (the run fails).
