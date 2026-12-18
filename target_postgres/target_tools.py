@@ -182,9 +182,9 @@ def _execute_sql(state_tracker, target, line_data):
 
     Runs only when this target's type is `target` (or in it, case-insensitive) and the
     target config sets enable_execute_sql. Everything received before it is written
-    first; the next message is read only after the SQL ran. The SQL runs outside a
-    transaction (autocommit), so VACUUM or CREATE INDEX CONCURRENTLY work; several
-    statements in one message run as one implicit transaction.
+    first; the next message is read only after the SQL ran. The SQL runs on its own
+    connection outside a transaction (autocommit); several statements in one message
+    run as one implicit transaction.
     """
     targets = line_data.get('target')
     if isinstance(targets, str):
@@ -203,11 +203,14 @@ def _execute_sql(state_tracker, target, line_data):
     # Write everything received before the message. Only states received before it are
     # emitted (every STATE already flushes and emits on arrival), so none points past the SQL.
     state_tracker.flush_streams(force=True)
-    conn = target.conn
-    conn.commit()  # nothing is pending after the flush; autocommit needs no open transaction
-    conn.autocommit = True
+    # Own connection, in autocommit: VACUUM or CREATE INDEX CONCURRENTLY work, and a SET
+    # inside the SQL cannot change the connection the target keeps loading with.
+    conn = target._get_connection(target.config, target.postgres_schema, LOGGER)
     try:
+        conn.autocommit = True
         with conn.cursor() as cur:
+            if target.config.get('before_run_sql'):
+                cur.execute(target.config['before_run_sql'])  # same session setup (e.g. SET ROLE)
             # Unqualified table names resolve to the configured schema
             cur.execute(sql_lib.SQL('SET search_path TO {}').format(sql_lib.Identifier(target.postgres_schema)))
             try:
@@ -217,14 +220,8 @@ def _execute_sql(state_tracker, target, line_data):
                 # The SQL itself is not logged: it can carry data. SQLSTATE says what failed.
                 raise TargetError('EXECUTE_SQL failed ({} chars): {} (SQLSTATE {})'.format(
                     len(sql), type(ex).__name__, getattr(ex, 'pgcode', None))) from None
-            finally:
-                try:
-                    cur.execute('RESET search_path')
-                except Exception:  # e.g. the connection dropped: keep the original error
-                    pass
     finally:
-        if not conn.closed:
-            conn.autocommit = False
+        conn.close()
     LOGGER.info('EXECUTE_SQL done ({}{} chars)'.format(
         '{} row(s), '.format(rowcount) if rowcount >= 0 else '', len(sql)))
 

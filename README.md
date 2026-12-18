@@ -267,7 +267,7 @@ A tap can ask the target to run SQL with a Peliqan Singer message:
 - If the run fails after the SQL succeeded, the next run can send it again: write SQL that is safe to run twice (e.g. `DELETE ... WHERE`, `CREATE ... IF NOT EXISTS`).
 - The SQL text is not logged, and errors show only its length, the error type and the database's error code, because the SQL can carry data.
 - Unqualified table names resolve to `postgres_schema`.
-- The SQL runs outside a transaction, so `VACUUM` or `CREATE INDEX CONCURRENTLY` work. Several statements in one message run as one implicit transaction.
+- The SQL runs on its own connection (with `before_run_sql` applied first), outside a transaction, so `VACUUM` or `CREATE INDEX CONCURRENTLY` work and a `SET` inside it does not affect the rest of the run. Several statements in one message run as one implicit transaction.
 - Only states received before the message are emitted before the SQL runs (every STATE is emitted when it arrives).
 - Rows of a versioned (FULL_TABLE) stream are only in the staging table until that stream's ACTIVATE_VERSION.
 
