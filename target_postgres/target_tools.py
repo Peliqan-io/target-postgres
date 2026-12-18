@@ -180,40 +180,53 @@ TARGET_TYPE = 'postgres'
 def _execute_sql(state_tracker, target, line_data):
     """EXECUTE_SQL: {"type": "EXECUTE_SQL", "target": "postgres" | [...], "sql": "..."}.
 
-    Runs only when this target's type is `target` (or in it). Everything received
-    before it is written first (records and deletes of every stream, then the
-    states they cover); the next message is read only after the SQL committed.
+    Runs only when this target's type is `target` (or in it, case-insensitive) and the
+    target config sets enable_execute_sql. Everything received before it is written
+    first; the next message is read only after the SQL ran. The SQL runs outside a
+    transaction (autocommit), so VACUUM or CREATE INDEX CONCURRENTLY work; several
+    statements in one message run as one implicit transaction.
     """
     targets = line_data.get('target')
     if isinstance(targets, str):
         targets = [targets]
-    if not isinstance(targets, list) or not targets:
+    if not isinstance(targets, list) or not targets or not all(isinstance(t, str) for t in targets):
         raise TargetError('`target` is required in EXECUTE_SQL (a target type or a list)')
-    if TARGET_TYPE not in targets:
-        LOGGER.info('EXECUTE_SQL for {} skipped: not meant for {}'.format(', '.join(map(str, targets)), TARGET_TYPE))
+    if TARGET_TYPE not in [t.strip().lower() for t in targets]:
+        LOGGER.warning('EXECUTE_SQL for {} skipped: not meant for {}'.format(', '.join(targets), TARGET_TYPE))
         return
     sql = line_data.get('sql')
     if not isinstance(sql, str) or not sql.strip():
         raise TargetError('`sql` is required in EXECUTE_SQL')
-    if target.config.get('disable_execute_sql'):
-        raise TargetError('EXECUTE_SQL refused: disable_execute_sql is set in the target config')
+    if not target.config.get('enable_execute_sql'):
+        raise TargetError('EXECUTE_SQL refused: enable_execute_sql is not set in the target config')
 
     # Write everything received before the message. Only states received before it are
     # emitted (every STATE already flushes and emits on arrival), so none points past the SQL.
     state_tracker.flush_streams(force=True)
-    with target.conn.cursor() as cur:
-        try:
+    conn = target.conn
+    conn.commit()  # nothing is pending after the flush; autocommit needs no open transaction
+    conn.autocommit = True
+    try:
+        with conn.cursor() as cur:
             # Unqualified table names resolve to the configured schema
-            cur.execute(sql_lib.SQL('SET LOCAL search_path TO {}').format(sql_lib.Identifier(target.postgres_schema)))
-            cur.execute(sql)
-            rowcount = cur.rowcount
-            target.conn.commit()
-        except Exception as ex:
-            target.conn.rollback()
-            # The SQL itself is not logged: it can carry data
-            raise TargetError('EXECUTE_SQL failed ({} chars): {} (SQLSTATE {})'.format(
-                len(sql), type(ex).__name__, getattr(ex, 'pgcode', None))) from None
-    LOGGER.info('EXECUTE_SQL done ({} row(s), {} chars)'.format(rowcount, len(sql)))
+            cur.execute(sql_lib.SQL('SET search_path TO {}').format(sql_lib.Identifier(target.postgres_schema)))
+            try:
+                cur.execute(sql)
+                rowcount = cur.rowcount
+            except Exception as ex:
+                # The SQL itself is not logged: it can carry data. SQLSTATE says what failed.
+                raise TargetError('EXECUTE_SQL failed ({} chars): {} (SQLSTATE {})'.format(
+                    len(sql), type(ex).__name__, getattr(ex, 'pgcode', None))) from None
+            finally:
+                try:
+                    cur.execute('RESET search_path')
+                except Exception:  # e.g. the connection dropped: keep the original error
+                    pass
+    finally:
+        if not conn.closed:
+            conn.autocommit = False
+    LOGGER.info('EXECUTE_SQL done ({}{} chars)'.format(
+        '{} row(s), '.format(rowcount) if rowcount >= 0 else '', len(sql)))
 
 
 def _send_usage_stats():
