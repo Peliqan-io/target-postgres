@@ -266,6 +266,8 @@ A tap can ask the target to run SQL with a Peliqan Singer message:
 ```
 
 - `target` is a target type or a list of them. target-postgres runs the SQL only if `postgres` is listed; otherwise it logs that it skipped it.
-- Before running it, the target writes every record and delete it received before the message, and emits the state they cover. The next message is read only after the SQL is committed.
+- Unqualified table names resolve to `postgres_schema` (`search_path` is set for the statement).
+- The SQL runs after everything received before the message was written. Only states received before the message are emitted before it (every STATE is emitted when it arrives), so no bookmark points past the SQL. If the run fails after the SQL succeeded, the next run can send it again: write SQL that is safe to run twice (e.g. `DELETE ... WHERE`, `CREATE ... IF NOT EXISTS`).
+- The SQL text is not logged, and errors name only its length and the error type, because the SQL can carry data.
 - Rows of a versioned (FULL_TABLE) stream are only in the staging table until that stream's ACTIVATE_VERSION.
 - A failing statement fails the run. `disable_execute_sql: true` refuses the message (the run fails).
